@@ -46,6 +46,56 @@ curl -fsS http://localhost:18432/health
 
 主管与编目员必须是不同身份。同一系列的保留、解除、签署和提议都以系列行维持原子性。任何一箱未到期、受保留令覆盖、非同系列或缺少待签提议时，整张签署拒绝。成功的事务同时写入清单头和所有所列封签。
 
+## 年末复核名单（120 盒摘要 / 20 席位）
+
+年末把现有评估入口（`archive_boxes` 摘要 + 每盒最新 `catalog_assessments`）的 120 盒摘要批量生成 20 席复核清单。实现位于 `backend/domain/review_text.py`（扫描文本归一）、`review_selection.py`（风险打分与席位分配）、`review_batch.py`（断点续跑编排）与 `review_routes.py`（API），表结构见 `backend/migrations/050_review_batches.sql`。
+
+处理规则与工单逐条对应：
+
+- **扫描重复**：NFKC 归一仅用于判重键；按换行、句读和空格切分风险单元，对“同一句抄两遍”（整句重复、重复物理行、重复分句/词组、无分隔的 `SS` 双写）做稳定去重，保留首次出现顺序，**同一盒内的风险排序绝不重排**；判重后输出 `risk_lines` 与 `clean_summary`，并记录 `duplicate_removed`、`doubled_collapsed`。
+- **简写卡一行**：归一与选座都没有最少行数/长度门槛，单行简写卡的每个单元原样保留（`single_line=true`）。
+- **永久内容保护**：`category='permanent'` 的盒先走受保护车道，按风险序直接占席，不受系列上限约束；打分本身与摘要长度无关（不奖励长段活动说明），短永久卡不会被挤出。
+- **繁忙系列限额**：普通按风险序（分数降序、accession 升序，完全确定）填席，每个系列默认上限 `ceil(席位/2)`（20 席即 10 席），可用 `max_per_series` 调整；仅当限额导致席位闲置时，末轮才放宽限额补齐，并以 `reason=risk_ranked_cap_relaxed` 标注。
+- **8 秒预算**：120 盒的归一、打分与分配为纯内存计算加少量分批提交，本机实测全量生成约 0.1 秒；`tests/test_review_selection.py` 与 `tests/test_review_batch_db.py` 都断言整批低于 8000ms。
+- **断点续跑、不重复占位**：`review_candidates` 按 20 行/批提交打分检查点（`review_batches.processed_count` 为稳定 accession 序游标），`review_batch_items` 按 5 席/批提交；`PRIMARY KEY (batch_no, seat_no)` 与 `UNIQUE (batch_no, accession)` 从约束上杜绝重复占位，同批再跑只补缺失前缀。每批一把会话级 `pg_advisory_lock` 串行化并发运行；相同 `batch_no` 的重复请求幂等返回，中断后 `POST /review-batches/{batch_no}/resume` 或重跑 CLI 即续跑。
+- **已签交接不丢数据**：复核流程对 `disposition_manifests` / `disposition_manifest_lines` 只做 `SELECT`，复核表也不与交接表建外键级联；`rebuild` 只删除本批 `review_candidates` / `review_batch_items` 并重绕游标。集成测试在生成、续跑、并发和重建前后快照交接表，断言逐行不变。已签交接的盒若入选，清单中以 `signed_handoff=true` 与 `manifest_no` 标出供审计核对。
+
+API（需登录；读取任意角色，生成/续跑/重建需 `operator` 或 `admin`）：
+
+```bash
+# 一次性生成（默认 batch_no=RB-<年份>-YEAREND，seats=20；同名重复调用幂等）
+curl -fsS -X POST http://localhost:18432/review-batches \
+  -H "Authorization: Bearer <token>" -H 'Content-Type: application/json' \
+  -d '{"seats":20,"series":["RV-EVENT","RV-FOUND","RV-DEVICE","RV-ARCH"]}'
+# 兼容键名 seat_limit / series_codes；另有同义入口 POST /review/checklist
+curl -fsS http://localhost:18432/review-batches/RB-2026-YEAREND/checklist -H "Authorization: Bearer <token>"
+curl -fsS -X POST http://localhost:18432/review-batches/RB-2026-YEAREND/resume -H "Authorization: Bearer <token>"
+```
+
+命令行（容器内或本地 `backend/` 下，环境变量与 API 相同）：
+
+```bash
+python -m scripts.review_checklist --seats 20 --out artifacts/review-2026.json
+# 中断演练：先在 2 个打分块后停（退出码 3），再用同一 batch_no 续跑
+python -m scripts.review_checklist --batch-no RB-DRILL --series RV-EVENT ... --interrupt-after-chunks 2
+python -m scripts.review_checklist --batch-no RB-DRILL --series RV-EVENT ... --resume
+```
+
+可复现的 120 盒演练数据（88 盒繁忙活动系列含各类扫描重复、8 张短永久卡、14 盒设备维保含一条专项保留令、10 盒综合卡含 2 盒已签 `RV-MF-2026-01`，并对 120 盒跑真实文本模型评估）：
+
+```bash
+docker compose exec -T backend python -m scripts.seed_review_scenario
+docker compose exec -T backend python -m scripts.review_checklist \
+  --batch-no RB-2026-SCENARIO --seats 20 \
+  --series RV-EVENT --series RV-FOUND --series RV-DEVICE --series RV-ARCH
+```
+
+测试（纯策略测试无需数据库；数据库测试在 `DATABASE_URL` 不可达时自动跳过）：
+
+```bash
+cd backend && python -m pytest tests/ -q
+```
+
 ## 目录结构
 
 ```text
@@ -58,18 +108,25 @@ curl -fsS http://localhost:18432/health
 │   │   ├── auth_routes.py   登录和身份查询接口
 │   │   ├── jobs.py          后台任务入队与状态查询
 │   │   └── queue_worker.py  从 PostgreSQL 取任务，执行后记录结果并更新 Redis 心跳
-│   ├── domain/              档案盒入库、类别建议、保留令与逐盒处置
+│   ├── domain/              档案盒入库、类别建议、保留令、逐盒处置与年末复核名单
 │   │   ├── routes.py        业务 API 的路由入口
 │   │   ├── accessions.py    登记档案系列、库位和封签
 │   │   ├── text_model.py    根据样本生成档案类别建议
 │   │   ├── holds.py         登记和检查档案保留令
 │   │   ├── manifests.py     生成处置交接清单并记录逐盒确认
+│   │   ├── review_text.py   扫描摘要去重归一，保持盒内风险顺序
+│   │   ├── review_selection.py  长度无关风险打分、永久保护与系列限额分配
+│   │   ├── review_batch.py  复核批次的检查点、断点续跑与席位占位
+│   │   ├── review_routes.py 复核清单 API
 │   │   ├── tasks.py         为 worker 注册本项目的异步任务
 │   │   └── seed.py          准备业务演示数据
-│   ├── migrations/          按编号执行的 PostgreSQL 迁移，覆盖档案入库、类别学习、保留令和处置凭据
+│   ├── migrations/          按编号执行的 PostgreSQL 迁移，覆盖档案入库、类别学习、保留令、处置凭据与年末复核批次
 │   │   └── 001_core.sql     创建账号、审计事件和任务队列表
-│   └── scripts/             演示环境初始化命令
-│       └── seed_demo.py     初始化演示账号并导入业务样例
+│   ├── tests/               复核归一/分配纯逻辑测试与 PostgreSQL、HTTP 集成测试（pytest）
+│   └── scripts/             演示环境初始化、120 盒复核演练数据与复核清单 CLI
+│       ├── seed_demo.py     初始化演示账号并导入业务样例
+│       ├── seed_review_scenario.py  安装 120 盒年末复核演练场景（扫描重复/短永久卡/繁忙系列/已签交接）
+│       └── review_checklist.py      断点续跑的 20 席复核清单生成命令
 ├── gateway/                 Nginx 网关配置
 │   └── default.conf         转发 HTTP 请求到 API，并限制登录频率
 ├── .env.example             本地启动所需的环境变量示例
